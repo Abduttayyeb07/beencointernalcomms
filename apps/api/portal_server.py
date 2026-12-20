@@ -134,6 +134,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://beenco:beenco@localh
 UPLOAD_ROOT = DATA_DIR / "uploads"
 PORT = int(os.environ.get("PORT", "4173"))
 HOST = os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0"
+TWITTER_MENTIONS_PROVIDER = os.environ.get("TWITTER_MENTIONS_PROVIDER", "twitterapi.io").strip().lower()
+BLIPBIRD_API_KEY = os.environ.get("BLIPBIRD_API_KEY", "").strip()
 TWITTERAPI_IO_KEY = os.environ.get("TWITTERAPI_IO_KEY", "").strip()
 TWITTER_MENTIONS_RETENTION_DAYS = max(1, int(os.environ.get("TWITTER_MENTIONS_RETENTION_DAYS", "90")))
 TWITTER_MENTIONS_MAX_PAGES = max(1, min(5, int(os.environ.get("TWITTER_MENTIONS_MAX_PAGES", "1"))))
@@ -2599,7 +2601,18 @@ def next_twitter_mentions_account(now: datetime) -> str | None:
     return None
 
 
+def twitter_mentions_source() -> tuple[str, str]:
+    if TWITTER_MENTIONS_PROVIDER == "blipbird":
+        return "https://api.blipbird.com/twitter/user/mentions", BLIPBIRD_API_KEY
+    if TWITTER_MENTIONS_PROVIDER == "twitterapi.io":
+        return "https://api.twitterapi.io/twitter/user/mentions", TWITTERAPI_IO_KEY
+    return "", ""
+
+
 def fetch_twitter_mentions_for_account(username: str, since_unix: int) -> tuple[str, list[dict]]:
+    endpoint, api_key = twitter_mentions_source()
+    if not api_key:
+        raise RuntimeError("X mentions provider or key is missing.")
     tweets: list[dict] = []
     cursor = ""
     seen_cursors: set[str] = set()
@@ -2609,10 +2622,11 @@ def fetch_twitter_mentions_for_account(username: str, since_unix: int) -> tuple[
             params["cursor"] = cursor
         query = urllib.parse.urlencode(params)
         request = urllib.request.Request(
-            f"https://api.twitterapi.io/twitter/user/mentions?{query}",
-            headers={"X-API-Key": TWITTERAPI_IO_KEY, "Accept": "application/json"},
+            f"{endpoint}?{query}",
+            headers={"Accept": "application/json"},
             method="GET",
         )
+        request.add_unredirected_header("X-API-Key", api_key)
         try:
             with urllib.request.urlopen(request, timeout=25) as response:
                 payload = json.loads(response.read().decode("utf-8"))
@@ -2620,9 +2634,11 @@ def fetch_twitter_mentions_for_account(username: str, since_unix: int) -> tuple[
             if exc.code == 429:
                 raise TwitterMentionsRateLimited(f"@{username}: HTTP Error 429: Too Many Requests") from exc
             raise
-        if payload.get("status") not in (None, "success"):
-            raise RuntimeError(payload.get("message") or f"Twitter API returned an error for @{username}.")
-        tweets.extend(tweet for tweet in payload.get("tweets", []) if isinstance(tweet, dict))
+        # A failed page must not advance the stored last-poll timestamp.
+        if (not isinstance(payload, dict) or payload.get("status") not in (None, "success")
+                or not isinstance(payload.get("tweets"), list)):
+            raise RuntimeError(f"Invalid mentions response for @{username}.")
+        tweets.extend(tweet for tweet in payload["tweets"] if isinstance(tweet, dict))
         next_cursor = str(payload.get("next_cursor") or "")
         if not payload.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
             break
@@ -2632,7 +2648,7 @@ def fetch_twitter_mentions_for_account(username: str, since_unix: int) -> tuple[
 
 
 def poll_twitter_mentions() -> int:
-    if not TWITTERAPI_IO_KEY or not TWITTER_MENTION_ACCOUNTS:
+    if not twitter_mentions_source()[1] or not TWITTER_MENTION_ACCOUNTS:
         return 0
     if not TWITTER_MENTIONS_LOCK.acquire(blocking=False):
         return 0
@@ -2797,15 +2813,15 @@ def poll_twitter_mentions() -> int:
 
 
 def trigger_twitter_mentions_poll() -> bool:
-    if not TWITTERAPI_IO_KEY or TWITTER_MENTIONS_STATE.get("running"):
+    if not twitter_mentions_source()[1] or TWITTER_MENTIONS_STATE.get("running"):
         return False
     threading.Thread(target=poll_twitter_mentions, daemon=True, name="TwitterMentionsManualPoll").start()
     return True
 
 
 def start_twitter_mentions_scheduler() -> None:
-    if not TWITTERAPI_IO_KEY:
-        print("Twitter Mentions Monitor: disabled (TWITTERAPI_IO_KEY is not configured)", flush=True)
+    if not twitter_mentions_source()[1]:
+        print("Twitter Mentions Monitor: disabled (X mentions provider or key is not configured)", flush=True)
         return
 
     def scheduler_loop() -> None:
@@ -3268,8 +3284,8 @@ class PortalHandler(SimpleHTTPRequestHandler):
             if user["role"] not in SUPER_ADMIN_ROLES:
                 self.write_error(403, "Super Admin role required.")
                 return
-            if not TWITTERAPI_IO_KEY:
-                self.write_error(503, "TWITTERAPI_IO_KEY is not configured on the server.")
+            if not twitter_mentions_source()[1]:
+                self.write_error(503, "X mentions provider or key is not configured on the server.")
                 return
             started = trigger_twitter_mentions_poll()
             self.write_json(202, {"started": started, "running": True})
@@ -3697,7 +3713,7 @@ class PortalHandler(SimpleHTTPRequestHandler):
             "notifications": [serialize_notification(row) for row in user_notes],
             "xMentions": x_mentions,
             "xMentionStatus": {
-                "configured": bool(TWITTERAPI_IO_KEY),
+                "configured": bool(twitter_mentions_source()[1]),
                 "running": bool(TWITTER_MENTIONS_STATE.get("running")),
                 "lastPoll": x_mentions_last_poll or TWITTER_MENTIONS_STATE.get("last_run") or "",
                 "lastError": TWITTER_MENTIONS_STATE.get("last_error") or "",
@@ -5572,7 +5588,7 @@ def main() -> None:
     start_weekly_report_scheduler()
     print(f"Weekly Team Report Scheduler: active (Mondays @ {WEEKLY_REPORT_HOUR:02d}:00 {WEEKLY_REPORT_TZ})", flush=True)
     start_twitter_mentions_scheduler()
-    if TWITTERAPI_IO_KEY:
+    if twitter_mentions_source()[1]:
         cycle_minutes = math.ceil((len(TWITTER_MENTION_ACCOUNTS) * TWITTER_MENTIONS_ACCOUNT_INTERVAL_SECONDS) / 60)
         print(
             f"Twitter Mentions Monitor: active (1 account every {TWITTER_MENTIONS_ACCOUNT_INTERVAL_SECONDS}s; full cycle about {cycle_minutes} minutes)",
